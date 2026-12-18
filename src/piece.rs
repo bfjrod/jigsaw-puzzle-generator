@@ -2,9 +2,10 @@ use crate::svg;
 use crate::transform;
 use crate::vector;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
 pub struct Position {
     pub x: i32,
     pub y: i32,
@@ -34,32 +35,185 @@ impl Piece {
     }
 }
 
+pub type SaltMap = HashMap<Position, u64>;
+
+/// Edge identity used by both edge rendering and the uniqueness planner:
+/// normalizes a (piece origin, side_index) pair to the shared Position two
+/// neighboring pieces both reference for their common edge.
+#[must_use]
+pub fn edge_position(x: i32, y: i32, side_index: u16) -> Position {
+    let mut pos = Position { x, y };
+    if side_index == 1 {
+        pos.x += 1;
+    }
+    if side_index == 2 {
+        pos.y += 1;
+    }
+    pos
+}
+
+fn edge_hash(pos: Position, salt: u64) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    pos.hash(&mut hasher);
+    salt.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// (parity, x-bucket, y-bucket) derived purely from the hash - same formula
+/// as the original hardcoded-salt version, just parameterized.
+fn edge_variant_values(hash: u64) -> (f32, u64, u64) {
+    let parity = if hash % 2 == 0 { 1.0 } else { -1.0 };
+    (parity, hash % 30, hash % 15)
+}
+
+/// Fingerprint of one edge as a specific piece sees it: whether it's a
+/// border (flat) edge, and if not, the sign + shape buckets after this
+/// side's own orientation flip is applied. Two edges with an identical
+/// fingerprint are visually/geometrically interchangeable.
+pub type EdgeSignature = (bool, i32, u64, u64);
+
+#[must_use]
+pub fn edge_signature(
+    x: i32,
+    y: i32,
+    side_index: u16,
+    border: bool,
+    salts: &SaltMap,
+) -> EdgeSignature {
+    if border {
+        return (true, 0, 0, 0);
+    }
+    let pos = edge_position(x, y, side_index);
+    let salt = *salts.get(&pos).unwrap_or(&123);
+    let hash = edge_hash(pos, salt);
+    let (parity, bx, by) = edge_variant_values(hash);
+    let mut inverted = parity;
+    if side_index == 2 || side_index == 3 {
+        inverted *= -1.0;
+    }
+    (false, if inverted > 0.0 { 1 } else { -1 }, bx, by)
+}
+
+/// Full 4-edge fingerprint of a piece - two pieces with the same signature
+/// would be physically interchangeable (even ignoring any printed image).
+#[must_use]
+pub fn piece_signature(
+    origin: (i32, i32),
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    salts: &SaltMap,
+) -> Vec<EdgeSignature> {
+    (0u16..4)
+        .map(|i| {
+            let border = match i {
+                0 => origin.1 == min_y,
+                1 => origin.0 == max_x,
+                2 => origin.1 == max_y,
+                3 => origin.0 == min_x,
+                _ => unreachable!(),
+            };
+            edge_signature(origin.0, origin.1, i, border, salts)
+        })
+        .collect()
+}
+
+/// All non-border edge Positions touched by a piece - candidates to reroll
+/// if this piece collides with another.
+#[must_use]
+pub fn piece_internal_edges(
+    origin: (i32, i32),
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+) -> Vec<Position> {
+    let mut edges = Vec::new();
+    if origin.1 != min_y {
+        edges.push(edge_position(origin.0, origin.1, 0));
+    }
+    if origin.0 != max_x {
+        edges.push(edge_position(origin.0, origin.1, 1));
+    }
+    if origin.1 != max_y {
+        edges.push(edge_position(origin.0, origin.1, 2));
+    }
+    if origin.0 != min_x {
+        edges.push(edge_position(origin.0, origin.1, 3));
+    }
+    edges
+}
+
+/// Rerolls colliding pieces' salts until every piece in the grid has a
+/// unique 4-edge signature (or `max_rounds` is exhausted). Returns the
+/// number of pieces still colliding after the last round (0 = fully unique).
+pub fn enforce_unique_pieces(
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    salts: &mut SaltMap,
+    max_rounds: u32,
+) -> usize {
+    for _round in 0..max_rounds {
+        let mut seen: HashMap<Vec<EdgeSignature>, (i32, i32)> = HashMap::new();
+        let mut collisions: Vec<(i32, i32)> = Vec::new();
+        for x in min_x..=max_x {
+            for y in min_y..=max_y {
+                let sig = piece_signature((x, y), min_x, max_x, min_y, max_y, salts);
+                if seen.contains_key(&sig) {
+                    collisions.push((x, y));
+                } else {
+                    seen.insert(sig, (x, y));
+                }
+            }
+        }
+        if collisions.is_empty() {
+            return 0;
+        }
+        for (x, y) in &collisions {
+            let candidates = piece_internal_edges((*x, *y), min_x, max_x, min_y, max_y);
+            // Reroll every internal edge of a colliding piece - cheaper than
+            // picking just one and often resolves multi-way collisions faster.
+            for pos in candidates {
+                let entry = salts.entry(pos).or_insert(123);
+                *entry += 1;
+            }
+        }
+    }
+    // Final count of still-colliding pieces, for reporting.
+    let mut seen: HashMap<Vec<EdgeSignature>, (i32, i32)> = HashMap::new();
+    let mut remaining = 0;
+    for x in min_x..=max_x {
+        for y in min_y..=max_y {
+            let sig = piece_signature((x, y), min_x, max_x, min_y, max_y, salts);
+            if seen.contains_key(&sig) {
+                remaining += 1;
+            } else {
+                seen.insert(sig, (x, y));
+            }
+        }
+    }
+    remaining
+}
+
 fn draw_side_variant(
     t: &transform::Transform,
     x: i32,
     y: i32,
     side_index: u16,
     border: bool,
+    salts: &SaltMap,
 ) -> Piece {
     let mut res = Piece::new();
 
-    let mut pos = Position { x, y };
+    let pos = edge_position(x, y, side_index);
+    let salt = *salts.get(&pos).unwrap_or(&123);
+    let hash = edge_hash(pos, salt);
+    let (parity, bx, by) = edge_variant_values(hash);
 
-    if side_index == 1 {
-        pos.x += 1;
-    }
-
-    if side_index == 2 {
-        pos.y += 1;
-    }
-
-    let salt = 123;
-    let mut hasher = DefaultHasher::new();
-    pos.hash(&mut hasher);
-    salt.hash(&mut hasher);
-    let hash = hasher.finish();
-
-    let mut inverted = if hash % 2 == 0 { 1.0 } else { -1.0 };
+    let mut inverted = parity;
     if side_index == 2 || side_index == 3 {
         inverted *= -1.0;
     }
@@ -92,8 +246,8 @@ fn draw_side_variant(
         vector::Vector { x: 1.50, y: 0.50 }, // 8
     ];
 
-    let x = ((hash % 30) as f32) / 50.0 - 0.25;
-    let y = ((hash % 15) as f32) / 50.0 - 0.0;
+    let x = (bx as f32) / 50.0 - 0.25;
+    let y = (by as f32) / 50.0 - 0.0;
 
     let skew = vector::Vector {
         x: x * inverted,
@@ -112,15 +266,21 @@ fn draw_side_variant(
 
     res.add_string(svg::draw_quadratic_curve(t, points[6], points[7], points[8]).as_str());
 
-    // if seed == 0 {
-    //     res.control_points.append(&mut points);
-    // }
-
     res
 }
 
 #[must_use]
-pub fn make(origin: (i32, i32), mut t: &mut transform::Transform, gap: f32, width: i32) -> Piece {
+pub fn make(
+    origin: (i32, i32),
+    t: &mut transform::Transform,
+    gap: f32,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    salts: &SaltMap,
+    fill: &str,
+) -> Piece {
     let mut res = Piece::new();
 
     let stroke = 0.004;
@@ -176,22 +336,18 @@ pub fn make(origin: (i32, i32), mut t: &mut transform::Transform, gap: f32, widt
             operations: t.operations.clone(),
         };
 
-        match (
-            i,
-            origin.0 == -width / 2,
-            origin.0 == width / 2,
-            origin.1 == -width / 2,
-            origin.1 == width / 2,
-        ) {
-            (0, _, _, true, _) => res.add(draw_side_variant(&s, origin.0, origin.1, i, true)),
-            (1, _, true, _, _) => res.add(draw_side_variant(&s, origin.0, origin.1, i, true)),
-            (2, _, _, _, true) => res.add(draw_side_variant(&s, origin.0, origin.1, i, true)),
-            (3, true, _, _, _) => res.add(draw_side_variant(&s, origin.0, origin.1, i, true)),
-            _ => res.add(draw_side_variant(&s, origin.0, origin.1, i, false)),
-        }
+        let border = match i {
+            0 => origin.1 == min_y,
+            1 => origin.0 == max_x,
+            2 => origin.1 == max_y,
+            3 => origin.0 == min_x,
+            _ => unreachable!(),
+        };
+
+        res.add(draw_side_variant(&s, origin.0, origin.1, i, border, salts));
     }
 
-    res.add_string(svg::path_end("darkblue", "black", stroke).as_str());
+    res.add_string(svg::path_end(fill, "black", stroke).as_str());
 
     res
 }
